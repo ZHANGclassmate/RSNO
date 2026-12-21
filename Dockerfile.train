@@ -1,0 +1,10 @@
+FROM rsno-dev:ubuntu22
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3-pip \
+    python3-matplotlib \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
+
+WORKDIR /workspace

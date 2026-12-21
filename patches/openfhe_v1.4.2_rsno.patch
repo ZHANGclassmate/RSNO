@@ -1,0 +1,414 @@
+diff --git a/src/pke/include/scheme/ckksrns/ckksrns-fhe.h b/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
+index 233234e..2cc772d 100644
+--- a/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
++++ b/src/pke/include/scheme/ckksrns/ckksrns-fhe.h
+@@ -101,6 +101,10 @@ public:
+     // coefficients corresponding to conj(U0^T); used in encoding
+     std::vector<std::vector<ReadOnlyPlaintext>> m_U0hatTPreFFT;
+ 
++    // RSNO Gate 0 probe decoding tables (shifted by -compositeDegree for 1 spectral mult)
++    std::vector<std::vector<ReadOnlyPlaintext>> m_U0PreFFT_RSNO_Path1;
++    std::vector<std::vector<ReadOnlyPlaintext>> m_U0PreFFT_RSNO_Path2;
++
+     Ciphertext<DCRTPoly> m_precompExp;
+     Ciphertext<DCRTPoly> m_precompExpI;
+ 
+@@ -244,6 +248,18 @@ public:
+                                                                             bool flag_i, double scale = 1,
+                                                                             uint32_t L = 0) const;
+ 
++    std::vector<std::vector<ReadOnlyPlaintext>> EvalSlotsToCoeffsPrecomputeNoI(
++        const CryptoContextImpl<DCRTPoly>& cc, const std::vector<std::complex<double>>& A,
++        const std::vector<uint32_t>& rotGroup, double scale = 1, uint32_t L = 0) const;
++
++    void EvalBootstrapRSNOPrecompute(const CryptoContextImpl<DCRTPoly>& cc, uint32_t slots);
++
++    Ciphertext<DCRTPoly> EvalBootstrapHalfEnc(ConstCiphertext<DCRTPoly>& ciphertext,
++                                              uint32_t* outCorrection = nullptr) const;
++
++    Ciphertext<DCRTPoly> EvalBootstrapHalfDec(ConstCiphertext<DCRTPoly>& ctxtEnc,
++                                              int pathMode, uint32_t correction) const;
++
+     //------------------------------------------------------------------------------
+     // EVALUATION: CoeffsToSlots and SlotsToCoeffs
+     //------------------------------------------------------------------------------
+diff --git a/src/pke/include/schemebase/base-scheme.h b/src/pke/include/schemebase/base-scheme.h
+index d735ad9..2a328b6 100644
+--- a/src/pke/include/schemebase/base-scheme.h
++++ b/src/pke/include/schemebase/base-scheme.h
+@@ -1163,6 +1163,10 @@ public:
+         return m_FHE->EvalBootstrap(ciphertext, numIterations, precision);
+     }
+ 
++    std::shared_ptr<FHEBase<Element>> GetFHE() const {
++        return m_FHE;
++    }
++
+     template <typename VectorDataType>
+     void EvalFBTSetup(const CryptoContextImpl<Element>& cc, const std::vector<VectorDataType>& coeffs,
+                       uint32_t numSlots, const BigInteger& PIn, const BigInteger& POut, const BigInteger& Bigq,
+diff --git a/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp b/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
+index c895b3e..9debca9 100644
+--- a/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
++++ b/src/pke/lib/scheme/ckksrns/ckksrns-fhe.cpp
+@@ -3380,4 +3380,360 @@ Ciphertext<DCRTPoly> FHECKKSRNS::KeySwitchSparse(Ciphertext<DCRTPoly>& ciphertex
+     return result;
+ }
+ 
++//------------------------------------------------------------------------------
++// RSNO Gate 0 Probe Helpers (Non-Invasive)
++//------------------------------------------------------------------------------
++
++std::vector<std::vector<ReadOnlyPlaintext>> FHECKKSRNS::EvalSlotsToCoeffsPrecomputeNoI(
++    const CryptoContextImpl<DCRTPoly>& cc, const std::vector<std::complex<double>>& A,
++    const std::vector<uint32_t>& rotGroup, double scale, uint32_t L) const {
++    uint32_t slots = rotGroup.size();
++    uint32_t M4    = cc.GetCyclotomicOrder() / 4;
++    if (slots == M4) {
++        OPENFHE_THROW("EvalSlotsToCoeffsPrecomputeNoI is only for sparsely-packed mode.");
++    }
++
++    auto& p = GetBootPrecom(slots);
++
++    int32_t levelBudget     = p.m_paramsDec[CKKS_BOOT_PARAMS::LEVEL_BUDGET];
++    int32_t layersCollapse  = p.m_paramsDec[CKKS_BOOT_PARAMS::LAYERS_COLL];
++    int32_t remCollapse     = p.m_paramsDec[CKKS_BOOT_PARAMS::LAYERS_REM];
++    int32_t numRotations    = p.m_paramsDec[CKKS_BOOT_PARAMS::NUM_ROTATIONS];
++    int32_t b               = p.m_paramsDec[CKKS_BOOT_PARAMS::BABY_STEP];
++    int32_t g               = p.m_paramsDec[CKKS_BOOT_PARAMS::GIANT_STEP];
++    int32_t numRotationsRem = p.m_paramsDec[CKKS_BOOT_PARAMS::NUM_ROTATIONS_REM];
++    int32_t bRem            = p.m_paramsDec[CKKS_BOOT_PARAMS::BABY_STEP_REM];
++    int32_t gRem            = p.m_paramsDec[CKKS_BOOT_PARAMS::GIANT_STEP_REM];
++
++    int32_t flagRem = (remCollapse == 0) ? 0 : 1;
++
++    std::vector<std::vector<ReadOnlyPlaintext>> result(levelBudget, std::vector<ReadOnlyPlaintext>(numRotations));
++    if (flagRem == 1 && levelBudget >= 1) {
++        result[levelBudget - 1].resize(numRotationsRem);
++    }
++
++    const auto cryptoParams  = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc.GetCryptoParameters());
++    uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
++    auto elementParams       = *(cryptoParams->GetElementParams());
++
++    uint32_t towersToDrop = (L == 0) ? 0 : elementParams.GetParams().size() - L - compositeDegree * levelBudget;
++    for (uint32_t i = 0; i < towersToDrop; ++i)
++        elementParams.PopLastParam();
++
++    uint32_t level0 = towersToDrop;
++
++    auto paramsQ   = elementParams.GetParams();
++    uint32_t sizeQ = paramsQ.size();
++    auto paramsP   = cryptoParams->GetParamsP()->GetParams();
++    uint32_t sizeP = paramsP.size();
++    std::vector<NativeInteger> moduli(sizeQ + sizeP);
++    std::vector<NativeInteger> roots(sizeQ + sizeP);
++    for (uint32_t i = 0; i < sizeQ; ++i) {
++        moduli[i] = paramsQ[i]->GetModulus();
++        roots[i]  = paramsQ[i]->GetRootOfUnity();
++    }
++    for (uint32_t i = 0; i < sizeP; ++i) {
++        moduli[sizeQ + i] = paramsP[i]->GetModulus();
++        roots[sizeQ + i]  = paramsP[i]->GetRootOfUnity();
++    }
++
++    std::vector<std::shared_ptr<ILDCRTParams<BigInteger>>> paramsVector(levelBudget - flagRem + 1);
++    for (int32_t s = 0; s < levelBudget - flagRem + 1; ++s) {
++        paramsVector[s] = std::make_shared<ILDCRTParams<BigInteger>>(cc.GetCyclotomicOrder(), moduli, roots);
++        for (uint32_t i = 0; i < compositeDegree; ++i, --sizeQ) {
++            moduli.erase(moduli.begin() + sizeQ - 1);
++            roots.erase(roots.begin() + sizeQ - 1);
++        }
++    }
++
++    auto coeff  = CoeffDecodingCollapse(A, rotGroup, levelBudget, false);
++    auto coeffi = coeff;  // Path 2: [U0 | U0] without i
++
++    for (int32_t s = 0; s < levelBudget - flagRem; s++) {
++        for (int32_t i = 0; i < b; i++) {
++#pragma omp parallel for
++            for (int32_t j = 0; j < g; j++) {
++                if (g * i + j != static_cast<int32_t>(numRotations)) {
++                    uint32_t rot = ReduceRotation(-g * i * (1 << (s * layersCollapse)), M4);
++                    auto clearTemp  = coeff[s][g * i + j];
++                    auto clearTempi = coeffi[s][g * i + j];
++                    clearTemp.insert(clearTemp.end(), clearTempi.begin(), clearTempi.end());
++                    if ((flagRem == 0) && (s == levelBudget - flagRem - 1)) {
++                        for (uint32_t k = 0; k < clearTemp.size(); k++) {
++                            clearTemp[k] *= scale;
++                        }
++                    }
++
++                    auto rotateTemp      = Rotate(clearTemp, rot);
++                    result[s][g * i + j] = MakeAuxPlaintext(cc, paramsVector[s], rotateTemp, 1,
++                                                            level0 + compositeDegree * s, rotateTemp.size());
++                }
++            }
++        }
++    }
++
++    if (flagRem) {
++        int32_t s = levelBudget - flagRem;
++        for (int32_t i = 0; i < bRem; i++) {
++#pragma omp parallel for
++            for (int32_t j = 0; j < gRem; j++) {
++                if (gRem * i + j != static_cast<int32_t>(numRotationsRem)) {
++                    uint32_t rot = ReduceRotation(-gRem * i * (1 << (s * layersCollapse)), M4);
++                    auto clearTemp  = coeff[s][gRem * i + j];
++                    auto clearTempi = coeffi[s][gRem * i + j];
++                    clearTemp.insert(clearTemp.end(), clearTempi.begin(), clearTempi.end());
++                    for (uint32_t k = 0; k < clearTemp.size(); k++) {
++                        clearTemp[k] *= scale;
++                    }
++
++                    auto rotateTemp         = Rotate(clearTemp, rot);
++                    result[s][gRem * i + j] = MakeAuxPlaintext(cc, paramsVector[s], rotateTemp, 1,
++                                                               level0 + compositeDegree * s, rotateTemp.size());
++                }
++            }
++        }
++    }
++
++    return result;
++}
++
++void FHECKKSRNS::EvalBootstrapRSNOPrecompute(const CryptoContextImpl<DCRTPoly>& cc, uint32_t numSlots) {
++    const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(cc.GetCryptoParameters());
++
++    uint32_t M     = cc.GetCyclotomicOrder();
++    uint32_t slots = (numSlots == 0) ? M / 4 : numSlots;
++    uint32_t m     = 4 * slots;
++    if (M == m) {
++        OPENFHE_THROW("EvalBootstrapRSNOPrecompute requires sparsely-packed slots.");
++    }
++
++    auto& p = GetBootPrecom(slots);
++    bool isLTBootstrap =
++        (p.m_paramsEnc[CKKS_BOOT_PARAMS::LEVEL_BUDGET] == 1) && (p.m_paramsDec[CKKS_BOOT_PARAMS::LEVEL_BUDGET] == 1);
++    if (isLTBootstrap) {
++        OPENFHE_THROW("EvalBootstrapRSNOPrecompute requires FFT bootstrapping (levelBudget > {1,1}).");
++    }
++
++    uint32_t mmask = m - 1;
++    std::vector<uint32_t> rotGroup(slots);
++    uint32_t fivePows = 1;
++    for (uint32_t i = 0; i < slots; ++i) {
++        rotGroup[i] = fivePows;
++        fivePows *= 5;
++        fivePows &= mmask;
++    }
++
++    std::vector<std::complex<double>> ksiPows(m + 1);
++    double ak = 2 * M_PI / m;
++    for (uint32_t j = 0; j < m; ++j) {
++        double angle = ak * j;
++        ksiPows[j].real(std::cos(angle));
++        ksiPows[j].imag(std::sin(angle));
++    }
++    ksiPows[m] = ksiPows[0];
++
++    uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
++    double qDouble           = GetBigModulus(cryptoParams);
++    double factor            = static_cast<uint128_t>(1) << static_cast<uint32_t>(std::round(std::log2(qDouble)));
++    double pre               = (compositeDegree > 1) ? 1.0 : qDouble / factor;
++    double scaleDec          = (compositeDegree > 1) ? qDouble / cryptoParams->GetScalingFactorReal(0) : 1.0 / pre;
++
++    uint32_t approxModDepth = GetModDepthInternal(cryptoParams->GetSecretKeyDist());
++    uint32_t depthBT =
++        approxModDepth + p.m_paramsEnc[CKKS_BOOT_PARAMS::LEVEL_BUDGET] + p.m_paramsDec[CKKS_BOOT_PARAMS::LEVEL_BUDGET];
++
++    auto st     = cryptoParams->GetScalingTechnique();
++    uint32_t L0 = cryptoParams->GetElementParams()->GetParams().size() - (st == FLEXIBLEAUTOEXT);
++    uint32_t lDec = L0 - compositeDegree * depthBT;
++
++    p.m_U0PreFFT_RSNO_Path1 =
++        EvalSlotsToCoeffsPrecompute(cc, ksiPows, rotGroup, false, scaleDec, lDec - compositeDegree);
++    p.m_U0PreFFT_RSNO_Path2 =
++        EvalSlotsToCoeffsPrecomputeNoI(cc, ksiPows, rotGroup, scaleDec, lDec - compositeDegree);
++}
++
++Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapHalfEnc(ConstCiphertext<DCRTPoly>& ciphertext,
++                                                      uint32_t* outCorrection) const {
++    const auto cryptoParams = std::dynamic_pointer_cast<CryptoParametersCKKSRNS>(ciphertext->GetCryptoParameters());
++    if (cryptoParams->GetKeySwitchTechnique() != HYBRID)
++        OPENFHE_THROW("CKKS Bootstrapping only supported with Hybrid key switching.");
++    auto st = cryptoParams->GetScalingTechnique();
++#if NATIVEINT == 128
++    if (st == FLEXIBLEAUTO || st == FLEXIBLEAUTOEXT)
++        OPENFHE_THROW("128-bit CKKS Bootstrapping only supported for FIXEDMANUAL and FIXEDAUTO.");
++#endif
++
++    auto cc                  = ciphertext->GetCryptoContext();
++    uint32_t L0              = cryptoParams->GetElementParams()->GetParams().size();
++    uint32_t compositeDegree = cryptoParams->GetCompositeDegree();
++    uint32_t slots           = ciphertext->GetSlots();
++    if (slots == cc->GetCyclotomicOrder() / 4)
++        OPENFHE_THROW("EvalBootstrapHalfEnc requires sparsely-packed slots.");
++
++    auto& p = GetBootPrecom(slots);
++    bool isLTBootstrap =
++        (p.m_paramsEnc[CKKS_BOOT_PARAMS::LEVEL_BUDGET] == 1) && (p.m_paramsDec[CKKS_BOOT_PARAMS::LEVEL_BUDGET] == 1);
++    if (isLTBootstrap)
++        OPENFHE_THROW("EvalBootstrapHalfEnc requires FFT bootstrapping (levelBudget > {1,1}).");
++
++    auto elementParamsRaised = *(cryptoParams->GetElementParams());
++    if (st == FLEXIBLEAUTOEXT)
++        elementParamsRaised.PopLastParam();
++
++    auto paramsQ   = elementParamsRaised.GetParams();
++    uint32_t sizeQ = paramsQ.size();
++    std::vector<NativeInteger> moduli(sizeQ);
++    std::vector<NativeInteger> roots(sizeQ);
++    for (uint32_t i = 0; i < sizeQ; ++i) {
++        moduli[i] = paramsQ[i]->GetModulus();
++        roots[i]  = paramsQ[i]->GetRootOfUnity();
++    }
++    auto elementParamsRaisedPtr =
++        std::make_shared<ILDCRTParams<DCRTPoly::Integer>>(cc->GetCyclotomicOrder(), moduli, roots);
++
++    double qDouble = GetBigModulus(cryptoParams);
++    double powP    = std::pow(2, cryptoParams->GetPlaintextModulus());
++    int32_t deg    = std::round(std::log2(qDouble / powP));
++#if NATIVEINT != 128
++    if (deg > static_cast<int32_t>(m_correctionFactor) && st != COMPOSITESCALINGAUTO && st != COMPOSITESCALINGMANUAL) {
++        OPENFHE_THROW("Degree [" + std::to_string(deg) + "] must be less than or equal to the correction factor [" +
++                      std::to_string(m_correctionFactor) + "].");
++    }
++#endif
++    uint32_t correction = m_correctionFactor - deg;
++    if (outCorrection)
++        *outCorrection = correction;
++    double post         = std::pow(2, static_cast<double>(deg));
++    double pre          = (compositeDegree > 1) ? cryptoParams->GetScalingFactorReal(0) / qDouble : 1. / post;
++    uint64_t scalar     = std::llround(post);
++
++    auto raised = ciphertext->Clone();
++    auto algo   = cc->GetScheme();
++    algo->ModReduceInternalInPlace(raised, compositeDegree * (raised->GetNoiseScaleDeg() - 1));
++    AdjustCiphertext(raised, correction);
++
++    uint32_t N = cc->GetRingDimension();
++    if (compositeDegree > 1) {
++        auto& ctxtDCRT = raised->GetElements();
++        ExtendCiphertext(ctxtDCRT, *cc, elementParamsRaisedPtr);
++        raised->SetLevel(L0 - ctxtDCRT[0].GetNumOfElements());
++    }
++    else {
++        if (cryptoParams->GetSecretKeyDist() == SPARSE_ENCAPSULATED) {
++            auto evalKeyMap = cc->GetEvalAutomorphismKeyMap(raised->GetKeyTag());
++            raised = KeySwitchSparse(raised, evalKeyMap.at(2 * N - 4));
++            auto& ctxtDCRT = raised->GetElements();
++            for (auto& poly : ctxtDCRT) {
++                poly.SetFormat(COEFFICIENT);
++                DCRTPoly temp(elementParamsRaisedPtr, COEFFICIENT);
++                temp = poly.GetElementAtIndex(0);
++                temp.SetFormat(EVALUATION);
++                poly = std::move(temp);
++            }
++            raised->SetLevel(L0 - ctxtDCRT[0].GetNumOfElements());
++            algo->KeySwitchInPlace(raised, evalKeyMap.at(2 * N - 2));
++        }
++        else {
++            auto& ctxtDCRT = raised->GetElements();
++            for (auto& poly : ctxtDCRT) {
++                poly.SetFormat(COEFFICIENT);
++                DCRTPoly temp(elementParamsRaisedPtr, COEFFICIENT);
++                temp = poly.GetElementAtIndex(0);
++                temp.SetFormat(EVALUATION);
++                poly = std::move(temp);
++            }
++            raised->SetLevel(L0 - ctxtDCRT[0].GetNumOfElements());
++        }
++    }
++
++    std::vector<double> coefficients;
++    double k = 0;
++    if (cryptoParams->GetSecretKeyDist() == SPARSE_TERNARY) {
++        coefficients = g_coefficientsSparse;
++        k            = 1.0;
++    }
++    else if (cryptoParams->GetSecretKeyDist() == SPARSE_ENCAPSULATED) {
++        coefficients = g_coefficientsSparseEncapsulated;
++        k            = 1.0;
++    }
++    else {
++        if ((compositeDegree == 1) || ((compositeDegree == 2) && (N < (1 << 17)))) {
++            coefficients = g_coefficientsUniform;
++            k            = K_UNIFORM;
++        }
++        else {
++            coefficients = g_coefficientsUniformExt;
++            k            = K_UNIFORMEXT;
++        }
++    }
++
++    cc->EvalMultInPlace(raised, pre * (1.0 / (k * N)));
++
++    double coeffLowerBound = -1;
++    double coeffUpperBound = 1;
++
++    for (uint32_t j = 1; j < N / (2 * slots); j <<= 1)
++        cc->EvalAddInPlaceNoCheck(raised, cc->EvalRotate(raised, j * slots));
++
++    algo->ModReduceInternalInPlace(raised, compositeDegree);
++    auto ctxtEnc = EvalCoeffsToSlots(p.m_U0hatTPreFFT, raised);
++
++    auto evalKeyMap = cc->GetEvalAutomorphismKeyMap(ctxtEnc->GetKeyTag());
++    auto conj       = Conjugate(ctxtEnc, evalKeyMap);
++    cc->EvalAddInPlaceNoCheck(ctxtEnc, conj);
++
++    if (st == FIXEDMANUAL) {
++        while (ctxtEnc->GetNoiseScaleDeg() > 1) {
++            cc->ModReduceInPlace(ctxtEnc);
++        }
++    }
++    else {
++        if (ctxtEnc->GetNoiseScaleDeg() == 2) {
++            algo->ModReduceInternalInPlace(ctxtEnc, compositeDegree);
++        }
++    }
++
++    ctxtEnc = cc->EvalChebyshevSeries(ctxtEnc, coefficients, coeffLowerBound, coeffUpperBound);
++
++    if (st != FIXEDMANUAL)
++        algo->ModReduceInternalInPlace(ctxtEnc, compositeDegree);
++    uint32_t numIter = (cryptoParams->GetSecretKeyDist() == UNIFORM_TERNARY) ? R_UNIFORM : R_SPARSE;
++    ApplyDoubleAngleIterations(ctxtEnc, numIter);
++
++    if (st != COMPOSITESCALINGAUTO && st != COMPOSITESCALINGMANUAL) {
++        algo->MultByIntegerInPlace(ctxtEnc, scalar);
++    }
++
++    if (st != FIXEDMANUAL)
++        algo->ModReduceInternalInPlace(ctxtEnc, compositeDegree);
++
++    return ctxtEnc;
++}
++
++Ciphertext<DCRTPoly> FHECKKSRNS::EvalBootstrapHalfDec(ConstCiphertext<DCRTPoly>& ctxtEnc,
++                                                      int pathMode, uint32_t correction) const {
++    uint32_t slots = ctxtEnc->GetSlots();
++    auto& p        = GetBootPrecom(slots);
++    auto cc        = ctxtEnc->GetCryptoContext();
++    auto algo      = cc->GetScheme();
++
++    Ciphertext<DCRTPoly> ctxtDec;
++    if (pathMode == 1) {
++        ctxtDec = EvalSlotsToCoeffs(p.m_U0PreFFT_RSNO_Path1, ctxtEnc);
++        cc->EvalAddInPlaceNoCheck(ctxtDec, cc->EvalRotate(ctxtDec, slots));
++    }
++    else if (pathMode == 2) {
++        ctxtDec = EvalSlotsToCoeffs(p.m_U0PreFFT_RSNO_Path2, ctxtEnc);
++    }
++    else {
++        OPENFHE_THROW("EvalBootstrapHalfDec: pathMode must be 1 or 2.");
++    }
++
++#if NATIVEINT != 128
++    uint64_t corFactor = static_cast<uint64_t>(1) << std::llround(correction);
++    algo->MultByIntegerInPlace(ctxtDec, corFactor);
++#endif
++    return ctxtDec;
++}
++
+ }  // namespace lbcrypto
